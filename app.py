@@ -47,14 +47,14 @@ METHOD_NAMES = {
     "GARCH-t": "GARCH-t",
     "HAR": "HAR",
     "HAR-X": "HAR-X",
-    "HAR-X ACI": T("HAR-X ACI (적응형 꼬리)", "HAR-X ACI (adaptive tail)"),
+    "FHS-GARCH ACI": T("FHS-GARCH ACI (적응형 꼬리)", "FHS-GARCH ACI (adaptive tail)"),
     "몬테카를로 정규": T("몬테카를로 (정규)", "Monte Carlo (normal)"),
     "몬테카를로 t": T("몬테카를로 (t, ν=5)", "Monte Carlo (t, ν=5)"),
     "ES 역사적": T("ES · 역사적", "ES · historical"),
     "ES 정규": T("ES · 정규", "ES · normal"),
     "ES GARCH-t": T("ES · GARCH-t", "ES · GARCH-t"),
     "ES HAR-X": T("ES · HAR-X", "ES · HAR-X"),
-    "ES HAR-X ACI": T("ES · HAR-X ACI", "ES · HAR-X ACI"),
+    "ES FHS-GARCH ACI": T("ES · FHS-GARCH ACI", "ES · FHS-GARCH ACI"),
 }
 SCEN_EN = {
     "리먼 파산 (2008-09-12→11-20)": "Lehman collapse (2008-09-12→11-20)",
@@ -133,6 +133,14 @@ def get_earnings(tickers):
 @st.cache_data(ttl=3600, show_spinner=T("VaR 백테스트 중…", "Backtesting VaR…"))
 def cached_backtest(ser: pd.Series, alpha: float, window: int, garch_window: int, earn: pd.Series | None = None):
     return risk.backtest_var(ser, alpha, window, garch_window=garch_window, earn=earn)
+
+
+ACI_WARM = 1000   # FHS-GARCH ACI 수준을 맞추는 기간(거래일). 전체를 걸으면 1분 가까이 걸린다(risk.fhs_aci_many)
+
+
+@st.cache_data(ttl=3600, show_spinner=T("적응형 VaR 계산 중…", "Computing adaptive VaR…"))
+def cached_fhs_aci(ser: pd.Series):
+    return risk.fhs_aci_many(ser, (0.95, 0.99), warm=ACI_WARM)
 
 
 @st.cache_data(ttl=24 * 3600, show_spinner=T("섹터 정보를 받는 중…", "Downloading sector data…"))
@@ -736,12 +744,10 @@ with tab_var:
     long_p = risk.portfolio_returns(long_w[hold], weights)
     # HAR-X 의 실적 항: 과거 발표만으로 투영한 다음 발표가 앞 horizon 일 근처인 보유 종목의 비중 합
     earn_v = risk.earnings_exposure(earn, weights, long_w.index, h=horizon, calendar=future_days)
-    # HAR-X ACI 는 1일 전용(표본 밖 검증이 1일 99% 기준) — 꼬리 수준을 지난 위반으로 맞추므로 전체 기간을 처음부터 걷는다
-    # (warm=None: 같은 자료의 백테스트 다음 날 예측과 정확히 같다)
+    # FHS-GARCH ACI 는 1일 전용(표본 밖 검증이 1일 99% 기준) — 꼬리 수준을 최근 ACI_WARM 거래일의 위반으로 맞춘다
     if horizon == 1:
         full_w = rets_all[cols].dropna()
         full_p = risk.portfolio_returns(full_w[hold], weights)
-        earn_f = risk.earnings_exposure(earn, weights, full_w.index, h=1, calendar=future_days)
         aci_src = {L_BOOK: full_p, L_REL: full_p - full_w[bench]}
     for label, series, gser in [(L_BOOK, port, long_p), (L_REL, excess, long_p - long_w[bench])]:
         t = risk.var_table(series, horizon=horizon)
@@ -767,9 +773,9 @@ with tab_var:
                 t.loc["ES HAR-X"] = [e_ for _, e_ in hv]
         if horizon == 1:
             try:
-                av = [risk.har_aci(aci_src[label], earn_f, a_) for a_ in (0.95, 0.99)]
-                t.loc["HAR-X ACI"] = [v_ for v_, _, _ in av]
-                t.loc["ES HAR-X ACI"] = [e_ for _, e_, _ in av]
+                av = list(cached_fhs_aci(aci_src[label]).values())
+                t.loc["FHS-GARCH ACI"] = [v_ for v_, _, _ in av]
+                t.loc["ES FHS-GARCH ACI"] = [e_ for _, e_, _ in av]
             except ValueError:
                 pass                      # 자료가 짧으면 행을 만들지 않는다
         if series is port:
@@ -811,12 +817,12 @@ with tab_var:
     table(both, fmt={c: (lambda v: pct(v)) for c in both.columns}, index_name=T("방법", "Method"))
     note(T(f"손실을 양수로 표기했다. FHS-GARCH, GARCH-t, HAR, HAR-X는 최근 {len(long_w)}거래일로 추정했다(다른 방법은 "
            f"{len(win)}일). 짧은 구간에서는 변동성이 낮게, 꼬리 두께가 불안정하게 추정되기 때문이다. "
-           "HAR-X ACI는 HAR-X와 같은 변동성에, 받을 수 있는 전체 기간의 실제 위반으로 맞춘 꼬리 분위수를 쓴다"
+           f"FHS-GARCH ACI는 FHS-GARCH와 같은 변동성에, 최근 {ACI_WARM}거래일의 실제 위반으로 맞춘 꼬리 분위수를 쓴다"
            "(1일만, 99%에서 검증 · 95%는 같은 규칙).",
            f"Losses are shown as positive numbers. FHS-GARCH, GARCH-t, HAR and HAR-X are estimated on the last "
            f"{len(long_w)} trading days (other methods use {len(win)}), because shorter samples understate volatility "
-           "and make the tail thickness unstable. HAR-X ACI uses the HAR-X volatility with a tail quantile tuned "
-           "to realized exceptions over the full available history (1-day only; validated at 99%, 95% uses the same rule)."))
+           "and make the tail thickness unstable. FHS-GARCH ACI uses the FHS-GARCH volatility with a tail quantile tuned "
+           f"to realized exceptions over the last {ACI_WARM} trading days (1-day only; validated at 99%, 95% uses the same rule)."))
     p(T("HAR은 내일의 변동성을 어제, 지난 1주, 지난 1달의 변동성으로 회귀해 예측하는 방법이다(Corsi 2009). "
         "HAR-X는 여기에 최근 하락의 크기(주가가 떨어진 뒤 변동성이 커지는 경향), 3개월 변동성, 그리고 앞으로 "
         "실적을 발표할 보유 종목의 비중을 더한다. 발표일은 회사가 공지한 일정이 아니라 지난 발표에서 투영한다"
@@ -918,7 +924,7 @@ with tab_bt:
                "99% only. This replays the current book as if it had been held throughout."))
 
         # ES 사후검증 — VaR 선을 넘은 날 '얼마나' 잃었는지가 예측 ES 와 맞았나
-        # 초과가 2회 미만이면 MF p 는 없다. HAR-X ACI 는 Z2 귀무분포가 없어(risk.backtest_var) McNeil–Frey 로만 판정한다
+        # 초과가 2회 미만이면 MF p 는 없다. FHS-GARCH ACI 는 Z2 귀무분포가 없어(risk.backtest_var) McNeil–Frey 로만 판정한다
         es_ok = ((sm["Z2 p"] >= 0.05) | sm["Z2 p"].isna()) & ~(sm["MF p"] < 0.05)
         es_passed = [METHOD_NAMES.get(m, m) for m in sm.index[es_ok]]
         p(T(f"VaR 검정은 손실이 한도를 넘은 <b>횟수</b>만 본다. ES(기대손실)는 한도를 넘은 날의 <b>평균 손실</b>에 대한 "
@@ -951,13 +957,13 @@ with tab_bt:
                "EWMA는 따로 정한 ES가 없어 같은 변동성의 정규분포 ES를 썼다. 코니시-피셔는 보정한 분위수를 꼬리 "
                "구간에서 평균했고, GARCH-t는 t분포(자유도 추정) 공식을 썼다. HAR과 HAR-X는 FHS-GARCH처럼 그날 예측한 "
                "변동성에 과거 표준화 잔차의 꼬리 평균을 곱했다. 초과가 2회 미만이면 McNeil–Frey는 계산하지 않는다. "
-               "HAR-X ACI는 꼬리 수준이 날마다 바뀌어 Z2 p값을 낼 귀무분포가 없으므로 McNeil–Frey로만 판정한다.",
+               "FHS-GARCH ACI는 꼬리 수준이 날마다 바뀌어 Z2 p값을 낼 귀무분포가 없으므로 McNeil–Frey로만 판정한다.",
                "Both tests are one-sided (they only flag understated losses); pass when both p-values are at least "
                "0.05. EWMA has no ES of its own, so it uses the normal ES at the EWMA volatility. Cornish-Fisher "
                "averages its adjusted quantile over the tail; GARCH-t uses the Student-t formula with estimated "
                "degrees of freedom. HAR and HAR-X, like FHS-GARCH, scale the tail average of past standardized "
                "residuals by that day's forecast volatility. McNeil–Frey is skipped with fewer than two exceptions. "
-               "HAR-X ACI changes its tail level daily, so Z2 has no null distribution for it; it is judged by "
+               "FHS-GARCH ACI changes its tail level daily, so Z2 has no null distribution for it; it is judged by "
                "McNeil–Frey alone."))
 
         m = st.selectbox(T("그림에 표시할 방법", "Method to plot"), list(bt.forecasts.columns),

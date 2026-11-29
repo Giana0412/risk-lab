@@ -248,7 +248,7 @@ ES_BASIS = {
     "GARCH-t": "t_ν 닫힌 꼴 × σ_GARCH",
     "HAR": "VaR 이하 표준화 잔차 평균 × σ_HAR",
     "HAR-X": "VaR 이하 표준화 잔차 평균 × σ_HAR-X",
-    "HAR-X ACI": "ACI 수준 a_t 이하 표준화 잔차 평균 × σ_HAR-X",
+    "FHS-GARCH ACI": "ACI 수준 a_t 이하 표준화 잔차 평균 × σ_GARCH",
 }
 
 
@@ -304,14 +304,14 @@ def backtest_var(r: pd.Series, alpha: float = 0.99, window: int = 250, refit: in
     HAR·HAR-X 도 garch_window 창으로 적합한다(계수 7–8개, 66일 지연 피처). 계수는 GARCH 와 같이 refit 일마다,
       σ̂·배율 c·표준화 잔차는 매일 갱신한다. earn: earnings_exposure(h=1) 를 r 날짜에 맞춘 것 — 값 s 는
       s+1 일 예측에 쓰인다. 없으면 HAR-X 는 실적 항 없이(레버리지·lv66 만) 돈다.
-    HAR-X ACI: HAR-X 와 같은 σ̂·잔차에 적응형 꼬리 수준(아래 ACI 주석)을 쓴다. 수준은 검정 첫날 1−α 에서 출발한다."""
+    FHS-GARCH ACI: FHS-GARCH 와 같은 σ·잔차에 적응형 꼬리 수준(아래 ACI 주석)을 쓴다. 수준은 검정 첫날 1−α 에서 출발한다."""
     r = r.dropna()
     x = r.to_numpy()
     gw = int(garch_window or window)
     start = max(window, gw)
     n = len(r) - start
     idx = r.index[start:]
-    names = list(METHODS) + ["FHS-GARCH", "GARCH-t", "HAR", "HAR-X", "HAR-X ACI"]
+    names = list(METHODS) + ["FHS-GARCH", "GARCH-t", "HAR", "HAR-X", "FHS-GARCH ACI"]
     V, E, S = ({m: np.empty(n) for m in names} for _ in range(3))
     ew = ewma_vol(r).to_numpy()            # ew[t] 는 t-1 까지로 만든 예측
     zq = -_N.inv_cdf(1 - alpha)
@@ -327,7 +327,7 @@ def backtest_var(r: pd.Series, alpha: float = 0.99, window: int = 250, refit: in
     hb = dict.fromkeys(HA)
     hz = {m: np.full((n, gw), np.nan) for m in HA}   # 그날의 표준화 잔차 (오른쪽 정렬)
     hk = {m: np.zeros(n, int) for m in HA}
-    a_t = 1 - alpha                         # HAR-X ACI 의 꼬리 수준 (ACI 주석)
+    a_t = 1 - alpha                         # FHS-GARCH ACI 의 꼬리 수준 (ACI 주석)
     for i in range(n):
         t = start + i
         past = r.iloc[t - window:t]
@@ -345,6 +345,10 @@ def backtest_var(r: pd.Series, alpha: float = 0.99, window: int = 250, refit: in
         V["FHS-GARCH"][i], E["FHS-GARCH"][i], S["FHS-GARCH"][i] = \
             -(g.mu + qz * sn), -(g.mu + z[z <= qz].mean() * sn), sn
         fz[i], mu_g[i] = z, g.mu
+        # FHS-GARCH ACI: 같은 σ·z, 분위수 수준만 지난 위반으로 조정. 갱신은 그날 수익을 본 뒤.
+        V["FHS-GARCH ACI"][i], E["FHS-GARCH ACI"][i] = _aci_var_es(z, sn, a_t, alpha, g.mu)
+        S["FHS-GARCH ACI"][i] = sn
+        a_t = _aci_update(a_t, alpha, x[t] < -V["FHS-GARCH ACI"][i])
         xt = gv - gt.mu
         _, nxt, _ = _filter(xt, gt.omega, gt.alpha, gt.beta, float(xt.var()))
         st_ = math.sqrt(nxt)
@@ -357,11 +361,6 @@ def backtest_var(r: pd.Series, alpha: float = 0.99, window: int = 250, refit: in
             q = np.quantile(z, 1 - alpha)
             V[m][i], E[m][i], S[m][i] = -q * sn, -z[z <= q].mean() * sn, sn
             hz[m][i, gw - len(z):], hk[m][i] = z, len(z)
-        # HAR-X ACI: HAR-X 의 σ̂·z 그대로, 분위수 수준만 지난 위반으로 조정. 갱신은 그날 수익을 본 뒤.
-        zx, snx = hz["HAR-X"][i, gw - hk["HAR-X"][i]:], S["HAR-X"][i]
-        V["HAR-X ACI"][i], E["HAR-X ACI"][i] = _aci_var_es(zx, snx, a_t, alpha)
-        S["HAR-X ACI"][i] = snx
-        a_t = _aci_update(a_t, 1 - alpha, x[t] < -V["HAR-X ACI"][i])
         m, sd, sk, ku = pv.mean(), pv.std(ddof=1), float(past.skew()), float(past.kurt())
         mu_w[i], sd_w[i], sk_w[i], ku_w[i] = m, sd, sk, ku
         V["역사적"][i], E["역사적"][i], S["역사적"][i] = var_historical(past, alpha), es_historical(past, alpha), sd
@@ -408,8 +407,8 @@ def backtest_var(r: pd.Series, alpha: float = 0.99, window: int = 250, refit: in
             light = "🟢 녹색" if k250 < 5 else ("🟡 황색" if k250 < 10 else "🔴 적색")
         z2 = es_z2(rv, V[m], E[m], alpha)
         p_z2 = float("nan")
-        # HAR-X ACI 는 Z2 귀무분포가 없다: HAR-X 잔차에서 뽑으면 위반율이 1−α 가 아니라 a_t 가 되어 Z2 가 부풀려진다
-        if n_sim and m != "HAR-X ACI":
+        # ACI 는 Z2 귀무분포가 없다: 그 잔차에서 뽑으면 위반율이 1−α 가 아니라 a_t 가 되어 Z2 가 부풀려진다
+        if n_sim and m != "FHS-GARCH ACI":
             rng = np.random.default_rng(seed + j)
             sims = np.concatenate([_z2_many(null_draws(m, rng, b), V[m], E[m], alpha)
                                    for b in [250] * (n_sim // 250) + ([n_sim % 250] if n_sim % 250 else [])])
@@ -1043,15 +1042,16 @@ def har_var_es(g: Har, alpha: float = 0.99, dist: str = "fhs") -> tuple[float, f
 
 # ── 적응형 꼬리 수준 (ACI) ─────────────────────────────────────────────────
 #
-# 표본 밖 검증(quant_auto ml/research/var_tail.py, 2026-11-30): HAR-X 의 99% 위반은 기대의 1.32–1.46배였다.
-#   σ̂ 수준은 맞지만(표본 밖 r/σ̂ 의 표준편차 1.02–1.05) 표본 밖 꼬리가 적합 창 잔차보다 6–11% 깊다 — 시기마다
-#   꼬리가 달라 과거 창이 다음 날을 대표하지 못한다. 고정 꼬리 모형(t·GPD)이나 과거 표본 밖 잔차로는 1.2배대에 머문다.
-# 적응형 보정(Gibbs–Candès 2021): 목표 위반율 p = 1−α 에 대해 a_{t+1} = a_t + γ(p − 위반_t), 분위수 수준 a_t.
-#   위반이 잦으면 수준을 낮춰(더 깊은 분위수) VaR 를 올리고, 드물면 되돌린다. γ = 0.005.
-#   분위수를 찾을 때만 수준을 [p/10, 5p] 로 자른다(99% 에서 [0.1%, 5%]). 내부 상태 a_t 는 자르지 않는다 — 검증한 그대로다.
-#   그래서 위반이 오래 없으면 a_t 가 아래로 쌓여, 위반이 다시 오면 VaR 가 늦게 풀린다(하루 γ·p 씩).
+# 표본 밖 검증(quant_auto ml/research/var_tail.py · var_aci.py, 2026-11-30): 99% 위반이 모든 방법에서 기대보다 많았다
+#   (HAR-X 1.32–1.46배, FHS-GARCH 1.27–1.28배). σ 수준은 맞지만(표본 밖 r/σ̂ 의 표준편차 1.02–1.05) 표본 밖 꼬리가
+#   적합 창 잔차보다 6–11% 깊다 — 시기마다 꼬리가 달라 과거 창이 다음 날을 대표하지 못한다. 고정 꼬리 모형(t·GPD)이나
+#   과거 표본 밖 잔차로는 1.2배대에 머문다.
+# 적응형 보정(Gibbs–Candès 2021): 목표 위반율 p = 1−α 에 대해 a_{t+1} = a_t + γ(p − 위반_t), 분위수 수준 a_t, γ = 0.005.
+#   위반이 잦으면 수준을 낮춰(더 깊은 분위수) VaR 를 올리고, 드물면 되돌린다. a_t 는 매일 [p/10, 5p] 로 자른다
+#   (99% 에서 [0.1%, 5%]) — 자르지 않으면 조용한 기간에 a_t 가 0 아래로 쌓여 VaR 가 오래 과하게 남는다.
+#   바탕은 FHS-GARCH 다. 사전 규칙으로 판정한 새 자료 30계열(ETF 10 · 무작위 8종목 북 20, var_aci.py):
+#     위반비 1.08 · Kupiec 기각 0/30 · 평균 VaR 는 HAR-X 의 1.08배 — HAR-X 바탕에 자르지 않은 ACI(1.20배)보다 덜 보수적.
 #   검증은 99% 1일 기준이다. 95% 는 같은 규칙을 범위만 비례해 쓴다(검증 안 됨).
-#   사전 규칙으로 판정한 새 자료 30계열(ETF 10 · 무작위 8종목 북 20): 위반비 1.01, Kupiec 기각 20 → 0, 독립성 기각 16 → 13.
 #   🔴 장기 위반율을 되먹임으로 맞추는 방법이다 — 위반이 몰리는 것(군집) 자체는 고치지 못한다.
 
 ACI_GAMMA = 0.005
@@ -1063,37 +1063,59 @@ def aci_clip(level: float, alpha: float = 0.99) -> float:
     return min(max(level, ACI_BOUNDS[0] * p), ACI_BOUNDS[1] * p)
 
 
-def _aci_var_es(z: np.ndarray, sigma: float, level: float, alpha: float = 0.99) -> tuple[float, float]:
-    """표준화 잔차 z 의 level 분위수(aci_clip 으로 자른 값)로 (VaR, ES) 손실 양수."""
+def _aci_var_es(z: np.ndarray, sigma: float, level: float, alpha: float = 0.99,
+                mu: float = 0.0) -> tuple[float, float]:
+    """표준화 잔차 z 의 level 분위수로 (VaR, ES) 손실 양수. mu 는 그 모형의 평균."""
     q = np.quantile(z, aci_clip(level, alpha))
-    return float(-q * sigma), float(-z[z <= q].mean() * sigma)
+    return float(-(mu + q * sigma)), float(-(mu + z[z <= q].mean() * sigma))
 
 
-def _aci_update(level: float, target: float, breached: bool) -> float:
-    return level + ACI_GAMMA * (target - float(breached))
+def _aci_update(level: float, alpha: float, breached: bool) -> float:
+    return aci_clip(level + ACI_GAMMA * ((1 - alpha) - float(breached)), alpha)
 
 
-def har_aci(r: pd.Series, earn: pd.Series | None = None, alpha: float = 0.99, window: int = GARCH_WINDOW,
-            refit: int = 20, warm: int | None = None) -> tuple[float, float, float]:
-    """다음 1일 HAR-X ACI (VaR, ES, 쓰인 수준). backtest_var 와 같은 규칙(창 window, 계수 refit 일마다)으로 걸으며
-    수준을 맞춘다. warm=None(기본) 이면 자료 처음(window 번째 날)부터 — 같은 자료의 backtest_var 다음 날 예측과 정확히 같다.
-    warm 을 주면 마지막 warm 일만 걷는다(빠르지만 출발점·재적합 일정이 달라 값이 다르다). 자료가 window + 20 일보다 짧으면 ValueError."""
+def fhs_aci_many(r: pd.Series, alphas=(0.95, 0.99), window: int = GARCH_WINDOW, refit: int = 20,
+                 warm: int | None = None) -> dict[float, tuple[float, float, float]]:
+    """다음 1일 FHS-GARCH ACI {α: (VaR, ES, 수준 a)}. backtest_var 와 같은 규칙(창 window, GARCH 모수 refit 일마다)으로
+    걸으며 수준을 맞춘다. GARCH 적합은 α 들이 함께 쓴다.
+    warm=None 이면 자료 처음(window 번째 날)부터 — 같은 자료의 backtest_var 다음 날 예측과 정확히 같다.
+    warm 을 주면 마지막 warm 일만 걷는다(수준은 1−α 에서 출발, 재적합 일정은 그 출발점 기준) — 수준을 [p/10, 5p] 로
+    묶어 두므로 출발점의 영향은 수백 일 안에 사라지지만, 백테스트 값과 정확히 같지는 않다.
+    속도: 모수가 같은 refit 일 묶음의 σ 필터를 한 번에 돈다. 자료가 window + 20 일보다 짧으면 ValueError."""
     r = r.dropna()
-    F, y, f2, fs = _har_design(r, earn, 1)
-    A = np.column_stack([np.ones(len(r)), F[HARX_COLS].to_numpy()])
-    x = r.to_numpy()
+    x = r.to_numpy(float)
     n = len(r)
     if n < window + 20:
-        raise ValueError(f"HAR-X ACI 에 자료가 부족하다 ({n})")
+        raise ValueError(f"FHS-GARCH ACI 에 자료가 부족하다 ({n})")
     start = window if warm is None else max(window, n - warm)
-    a, b = 1 - alpha, None
-    for i, t in enumerate(range(start, n)):
-        b, _, sn, z = _har_step(A, y, f2, fs, _har_rows(t, window), t - 1, 1, None if i % refit == 0 else b)
-        v, _ = _aci_var_es(z, sn, a, alpha)
-        a = _aci_update(a, 1 - alpha, x[t] < -v)
-    b, _, sn, z = _har_step(A, y, f2, fs, _har_rows(n, window), n - 1, 1, None if (n - start) % refit == 0 else b)
-    v, e = _aci_var_es(z, sn, a, alpha)
-    return v, e, aci_clip(a, alpha)
+    lv = {al: 1 - al for al in alphas}
+    days = np.arange(start, n + 1)                       # 마지막 n 은 다음 날 예측
+    out = {}
+    for blk in range(0, len(days), refit):
+        ts = days[blk:blk + refit]
+        gpast = r.iloc[ts[0] - window:ts[0]]
+        g = garch_fit(gpast, _grid(gpast))
+        W = np.stack([x[t - window:t] for t in ts]) - g.mu  # (묶음, window)
+        s2 = W.var(axis=1)
+        S2 = np.empty_like(W)
+        for k in range(window):
+            S2[:, k] = s2
+            s2 = g.omega + g.alpha * W[:, k] ** 2 + g.beta * s2
+        Z = W / np.sqrt(S2)
+        for j, t in enumerate(ts):
+            for al in alphas:
+                v, e = _aci_var_es(Z[j], math.sqrt(s2[j]), lv[al], al, g.mu)
+                if t == n:
+                    out[al] = (v, e, lv[al])
+                else:
+                    lv[al] = _aci_update(lv[al], al, x[t] < -v)
+    return out
+
+
+def fhs_aci(r: pd.Series, alpha: float = 0.99, window: int = GARCH_WINDOW, refit: int = 20,
+            warm: int | None = None) -> tuple[float, float, float]:
+    """fhs_aci_many 의 α 하나짜리."""
+    return fhs_aci_many(r, (alpha,), window, refit, warm)[alpha]
 
 
 # ── 실적 점프 ───────────────────────────────────────────────────────────
