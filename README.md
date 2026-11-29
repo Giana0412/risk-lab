@@ -78,6 +78,21 @@ A Streamlit app that shows where a stock portfolio could be in a few weeks.
   likelihood and halves exceptions on earnings days, but it is not uniformly the best VaR (its exceptions still
   cluster on the book, and GARCH-t wins on relative returns). On the last 5 years (750 days) no absolute-return
   method is clearly better. Better volatility forecasts do not by themselves mean a better VaR.
+  **Out-of-sample check (2026-11-30, quant_auto `ml/research/var_cluster.py`):** on 39 series not used in
+  development (SPY 2000–2010, 18 sector/region/style ETFs over their full history, 20 random 8-stock S&P 500
+  books), every method had more 99% exceptions than expected: 1,660 expected vs FHS-GARCH 2,133 (1.28×),
+  HAR-X 2,332 (1.40×), GARCH-t 2,460 (1.48×). HAR-X being closest to nominal above is a single development
+  series; over long samples FHS-GARCH covers best. A variant that adds GARCH(1,1) on HAR-X residuals cut
+  independence rejections on books (8→2 of 20; 9→5 on 20 fresh books) but missed the pre-set bar (sign test
+  p < .05), so it is not included.
+- **HAR-X ACI (adaptive tail).** The under-coverage comes from the tail, not the volatility level: out-of-sample
+  r/σ̂ has a standard deviation of 1.02–1.05, but its 1% quantile is 6–11% deeper than the fit-window residuals.
+  t and GPD tails, or quantiles of past out-of-sample residuals, stayed around 1.2× too many exceptions. Only
+  adaptive conformal calibration (Gibbs–Candès 2021: after frequent exceptions the next day's quantile level is
+  lowered, γ = 0.005) passed the pre-set bar on 30 fresh series (10 bond/gold/country ETFs, 20 random 8-stock
+  books): 1,186 expected exceptions, HAR-X 1.40× → ACI 1.01×, Kupiec rejections 20 → 0. 'HAR-X ACI' is added
+  to the 1-day VaR table and the backtest (HAR-X is unchanged). It fixes the long-run rate, not clustering
+  (independence rejections 16 → 13).
 - **numpy and pandas only.** No scipy: GARCH uses variance targeting to reduce the MLE to two parameters and
   evaluates a parameter grid in vectorized form. GARCH-t adds a ν grid on top of the same σ² paths and refines ν
   by golden-section search; the t distribution comes from the regularized incomplete beta function.
@@ -117,12 +132,13 @@ python3 -m pytest test_risk.py     # or, without pytest:
 python3 -c "import test_risk as t; [f() for n,f in vars(t).items() if n.startswith('test_')]"
 ```
 
-Thirty-nine checks on synthetic data with known answers: each VaR/ES method against theoretical values under a
+Forty-three checks on synthetic data with known answers: each VaR/ES method against theoretical values under a
 normal distribution, component VaR summing to portfolio VaR, chi-square tail probabilities, the independence
 test catching clustered exceptions, recovery of GARCH parameters from a simulated series, earnings reaction-day
 mapping (before open, after close, Friday after close, 00:00), variance addition from jumps, unbiasedness of the
 variance ratio, the NYSE holiday calendar, GARCH-t and the ES backtests, the longer GARCH window, and HAR/HAR-X (OLS recovers simulated HAR
-coefficients, projected earnings dates use only past reports, no look-ahead in the backtest, paired test days).
+coefficients, projected earnings dates use only past reports, no look-ahead in the backtest, paired test days), and HAR-X ACI
+(restores coverage when the tail thickens mid-sample; the live estimate equals the backtest forecast on the same day).
 
 ## Structure
 

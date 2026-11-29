@@ -508,7 +508,7 @@ def test_har_backtest_has_no_lookahead_and_keeps_pairing():
     assert (b.es[["HAR", "HAR-X"]] >= b.forecasts[["HAR", "HAR-X"]] - 1e-12).all().all()
     # 실적 노출을 넣어도 다른 방법의 예측은 그대로다
     b0 = risk.backtest_var(r, 0.99, 250, n_sim=0)
-    other = [m for m in b.forecasts.columns if m != "HAR-X"]
+    other = [m for m in b.forecasts.columns if m not in ("HAR-X", "HAR-X ACI")]   # ACI 는 HAR-X 위에 선다
     pd.testing.assert_frame_equal(b.forecasts[other], b0.forecasts[other])
     # k 번째 날부터 수익률을 바꿔도 그날까지의 예측(그날 아침 = k−1 까지의 자료)은 변하지 않는다
     k = 800
@@ -569,3 +569,28 @@ def test_liquidity_missing_volume_is_nan_not_inf():
     lq = risk.liquidity({"A": 1.0, "B": 0.0}, pd.Series({"A": 10.0, "B": 10.0}),
                         pd.Series({"A": float("nan"), "B": 0.0}), 1e6)
     assert lq["청산일"].isna().all()
+
+
+def test_harx_aci_restores_coverage_and_matches_backtest():
+    """ACI: 꼬리가 중간에 두꺼워지면 고정 분위수 HAR-X 는 과소 커버, ACI 는 기대 위반에 가깝다.
+    har_aci 를 그날 직전까지로 자르면 백테스트의 그날 예측과 같다 (warm=None = 같은 출발점)."""
+    r = _garch_sim(3000, seed=5)
+    r.index = pd.bdate_range("2010-01-01", periods=len(r))
+    x = r.to_numpy().copy()
+    m = np.random.default_rng(1).random(len(x)) < 0.03
+    x[1500:][m[1500:]] *= 2.5
+    r = pd.Series(x, index=r.index)
+    b = risk.backtest_var(r, 0.99, 250, n_sim=0)
+    s = b.summary
+    assert "HAR-X ACI" in b.forecasts.columns and (b.es["HAR-X ACI"] >= b.forecasts["HAR-X ACI"] - 1e-12).all()
+    exp = s.loc["HAR-X ACI", "기대"]
+    assert abs(s.loc["HAR-X ACI", "위반"] - exp) < abs(s.loc["HAR-X", "위반"] - exp)
+    assert s.loc["HAR-X ACI", "Kupiec p"] > 0.05
+    k = 1200
+    v, e, a = risk.har_aci(r.iloc[:k], warm=None)
+    assert abs(v - b.forecasts["HAR-X ACI"].loc[r.index[k]]) < 1e-12
+    assert 0.001 - 1e-12 <= a <= 0.05 + 1e-12 and e >= v
+    b2 = risk.backtest_var(r.iloc[:900], 0.99, 250, n_sim=250)
+    assert np.isnan(b2.summary.loc["HAR-X ACI", "Z2 p"]) and not np.isnan(b2.summary.loc["HAR-X", "Z2 p"])
+    for k2 in (1500, 2500):                                   # 기본 warm=None 은 어느 날이든 백테스트와 같다
+        assert abs(risk.har_aci(r.iloc[:k2])[0] - b.forecasts["HAR-X ACI"].loc[r.index[k2]]) < 1e-12
