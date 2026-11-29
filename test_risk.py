@@ -508,7 +508,7 @@ def test_har_backtest_has_no_lookahead_and_keeps_pairing():
     assert (b.es[["HAR", "HAR-X"]] >= b.forecasts[["HAR", "HAR-X"]] - 1e-12).all().all()
     # 실적 노출을 넣어도 다른 방법의 예측은 그대로다
     b0 = risk.backtest_var(r, 0.99, 250, n_sim=0)
-    other = [m for m in b.forecasts.columns if m not in ("HAR-X", "HAR-X ACI")]   # ACI 는 HAR-X 위에 선다
+    other = [m for m in b.forecasts.columns if m != "HAR-X"]
     pd.testing.assert_frame_equal(b.forecasts[other], b0.forecasts[other])
     # k 번째 날부터 수익률을 바꿔도 그날까지의 예측(그날 아침 = k−1 까지의 자료)은 변하지 않는다
     k = 800
@@ -571,9 +571,9 @@ def test_liquidity_missing_volume_is_nan_not_inf():
     assert lq["청산일"].isna().all()
 
 
-def test_harx_aci_restores_coverage_and_matches_backtest():
-    """ACI: 꼬리가 중간에 두꺼워지면 고정 분위수 HAR-X 는 과소 커버, ACI 는 기대 위반에 가깝다.
-    har_aci 를 그날 직전까지로 자르면 백테스트의 그날 예측과 같다 (warm=None = 같은 출발점)."""
+def test_fhs_aci_restores_coverage_and_matches_backtest():
+    """ACI: 꼬리가 중간에 두꺼워지면 고정 분위수 FHS-GARCH 는 과소 커버, ACI 는 기대 위반에 가깝다.
+    fhs_aci 를 그날 직전까지로 자르면 백테스트의 그날 예측과 정확히 같다. 수준은 [p/10, 5p] 안에 머문다."""
     r = _garch_sim(3000, seed=5)
     r.index = pd.bdate_range("2010-01-01", periods=len(r))
     x = r.to_numpy().copy()
@@ -582,15 +582,16 @@ def test_harx_aci_restores_coverage_and_matches_backtest():
     r = pd.Series(x, index=r.index)
     b = risk.backtest_var(r, 0.99, 250, n_sim=0)
     s = b.summary
-    assert "HAR-X ACI" in b.forecasts.columns and (b.es["HAR-X ACI"] >= b.forecasts["HAR-X ACI"] - 1e-12).all()
-    exp = s.loc["HAR-X ACI", "기대"]
-    assert abs(s.loc["HAR-X ACI", "위반"] - exp) < abs(s.loc["HAR-X", "위반"] - exp)
-    assert s.loc["HAR-X ACI", "Kupiec p"] > 0.05
-    k = 1200
-    v, e, a = risk.har_aci(r.iloc[:k], warm=None)
-    assert abs(v - b.forecasts["HAR-X ACI"].loc[r.index[k]]) < 1e-12
-    assert 0.001 - 1e-12 <= a <= 0.05 + 1e-12 and e >= v
+    assert "FHS-GARCH ACI" in b.forecasts.columns and (b.es["FHS-GARCH ACI"] >= b.forecasts["FHS-GARCH ACI"] - 1e-12).all()
+    exp = s.loc["FHS-GARCH ACI", "기대"]
+    assert abs(s.loc["FHS-GARCH ACI", "위반"] - exp) < abs(s.loc["FHS-GARCH", "위반"] - exp)
+    assert s.loc["FHS-GARCH ACI", "Kupiec p"] > 0.05
+    for k in (1200,):
+        v, e, a = risk.fhs_aci(r.iloc[:k])
+        assert abs(v - b.forecasts["FHS-GARCH ACI"].loc[r.index[k]]) < 1e-12
+        assert 0.001 - 1e-12 <= a <= 0.05 + 1e-12 and e >= v
+    # 앱은 최근 1,000일만 걷는다 — 수준을 묶어 두어 전체를 걸은 값과 크게 다르지 않아야 한다
+    full, w = risk.fhs_aci_many(r.iloc[:2000]), risk.fhs_aci_many(r.iloc[:2000], warm=1000)
+    assert all(abs(w[a_][0] / full[a_][0] - 1) < 0.1 for a_ in full)
     b2 = risk.backtest_var(r.iloc[:900], 0.99, 250, n_sim=250)
-    assert np.isnan(b2.summary.loc["HAR-X ACI", "Z2 p"]) and not np.isnan(b2.summary.loc["HAR-X", "Z2 p"])
-    for k2 in (1500, 2500):                                   # 기본 warm=None 은 어느 날이든 백테스트와 같다
-        assert abs(risk.har_aci(r.iloc[:k2])[0] - b.forecasts["HAR-X ACI"].loc[r.index[k2]]) < 1e-12
+    assert np.isnan(b2.summary.loc["FHS-GARCH ACI", "Z2 p"]) and not np.isnan(b2.summary.loc["FHS-GARCH", "Z2 p"])
